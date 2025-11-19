@@ -2,7 +2,7 @@
 
 #include "FrameDef.h"
 #include "CRC.h"
-#include <vector>
+#include "RingBuffer.h"
 #include <functional>
 #include <cstdint>
 #include <cstring>
@@ -19,13 +19,27 @@ namespace FrameProto {
 
     class FrameReceiver {
     public:
-        using Callback = std::function<void(const std::vector<uint8_t>&)>;
+        // Zero-copy callback: provides a pointer and length.
+        // The data is valid only during the callback.
+        using Callback = std::function<void(const uint8_t* data, size_t len)>;
 
-        FrameReceiver(Callback cb) : _callback(cb), _state(State::FAST_PATH_SYNC) {}
+        // Initialize with a large enough buffer (e.g., 2MB or more for 10Gbps)
+        FrameReceiver(Callback cb, size_t bufferSize = 2 * 1024 * 1024) 
+            : _callback(cb), _state(State::FAST_PATH_SYNC), _buffer(bufferSize) {}
 
         void onDataReceived(const uint8_t* data, size_t len) {
-            _buffer.insert(_buffer.end(), data, data + len);
-            processBuffer();
+            if (!_buffer.write(data, len)) {
+                // Buffer overflow! 
+                // In a real high-perf scenario, we might drop connection or log error.
+                // For now, we just drop the data or could try to process what we have.
+                // Let's try to process first to free space.
+                processBuffer();
+                if (!_buffer.write(data, len)) {
+                    // Still full, drop.
+                }
+            } else {
+                processBuffer();
+            }
         }
 
     private:
@@ -38,7 +52,7 @@ namespace FrameProto {
 
         Callback _callback;
         State _state;
-        std::vector<uint8_t> _buffer;
+        RingBuffer _buffer;
         uint32_t _currentPayloadLen = 0;
 
         void processBuffer() {
@@ -49,11 +63,10 @@ namespace FrameProto {
                     case State::FAST_PATH_SYNC:
                         // Expect SYNC at the beginning
                         if (_buffer.size() >= 2) {
-                            if (_buffer[0] == SYNC_BYTE_1 && _buffer[1] == SYNC_BYTE_2) {
+                            if (_buffer.peek(0) == SYNC_BYTE_1 && _buffer.peek(1) == SYNC_BYTE_2) {
                                 _state = State::FAST_PATH_HEADER;
                                 progress = true;
                             } else {
-                                // Fast path failed, switch to Resync
                                 _state = State::RESYNC_SEARCH;
                                 progress = true; 
                             }
@@ -63,34 +76,27 @@ namespace FrameProto {
                     case State::FAST_PATH_HEADER:
                         // Need HEADER_SIZE (7 bytes)
                         if (_buffer.size() >= HEADER_SIZE) {
-                            // We already checked SYNC in previous state, but let's re-verify if we want to be safe,
-                            // or just assume it's there. 
-                            // Actually, if we came from FAST_PATH_SYNC, 0 and 1 are SYNC.
-                            
-                            // Parse Length
+                            // Read Length (bytes 2-5)
                             uint32_t lenBE;
-                            std::memcpy(&lenBE, &_buffer[2], 4);
-                            // Verify H_CRC
-                            uint8_t stored_crc = _buffer[6];
+                            _buffer.peekBytes(2, reinterpret_cast<uint8_t*>(&lenBE), 4);
+                            
+                            // Read H_CRC (byte 6)
+                            uint8_t stored_crc = _buffer.peek(6);
                             uint8_t calc_crc = crc8(reinterpret_cast<uint8_t*>(&lenBE), 4);
 
                             if (stored_crc == calc_crc) {
                                 _currentPayloadLen = ntohl(lenBE);
                                 if (_currentPayloadLen > MAX_PAYLOAD_SIZE) {
-                                    // Sanity check failed
                                     _state = State::RESYNC_SEARCH;
-                                    // Consume 1 byte to start search
-                                    _buffer.erase(_buffer.begin()); 
+                                    _buffer.commitRead(1); // Consume 1 byte
                                     progress = true;
                                 } else {
                                     _state = State::FAST_PATH_PAYLOAD;
                                     progress = true;
                                 }
                             } else {
-                                // Header CRC failed
                                 _state = State::RESYNC_SEARCH;
-                                // Consume 1 byte to start search
-                                _buffer.erase(_buffer.begin());
+                                _buffer.commitRead(1); // Consume 1 byte
                                 progress = true;
                             }
                         }
@@ -99,33 +105,63 @@ namespace FrameProto {
                     case State::FAST_PATH_PAYLOAD:
                         // Need HEADER_SIZE + Payload + FOOTER_SIZE
                         if (_buffer.size() >= HEADER_SIZE + _currentPayloadLen + FOOTER_SIZE) {
-                            const uint8_t* payloadPtr = _buffer.data() + HEADER_SIZE;
-                            const uint8_t* footerPtr = payloadPtr + _currentPayloadLen;
-
-                            // Verify P_CRC
+                            // Get linear view of the payload for CRC calculation and callback
+                            // We need to access payload + footer.
+                            // Payload starts at offset HEADER_SIZE.
+                            
+                            // To avoid copying payload for CRC, we can use a chunked CRC if RingBuffer exposed it,
+                            // but for now let's use getLinearReadable which might copy if wrapped.
+                            // Optimization: Check if wrapped. If not, zero copy.
+                            
+                            // We need the whole frame (Header+Payload+Footer) to be consumed eventually.
+                            // But we only need Payload+Footer for verification.
+                            
+                            // Let's get the payload pointer first.
+                            // Note: getLinearReadable starts from readPos.
+                            // We need to skip HEADER_SIZE to get to payload.
+                            // But getLinearReadable is from readPos.
+                            
+                            // Strategy:
+                            // 1. Peek Footer CRC.
+                            // 2. Calculate Payload CRC.
+                            
                             uint32_t stored_pcrc;
-                            std::memcpy(&stored_pcrc, footerPtr, 4);
+                            _buffer.peekBytes(HEADER_SIZE + _currentPayloadLen, reinterpret_cast<uint8_t*>(&stored_pcrc), 4);
                             stored_pcrc = ntohl(stored_pcrc);
 
+                            // Calculate CRC. This is the expensive part if we force linearization.
+                            // Ideally CRC32 should support scatter/gather or iterator.
+                            // For this implementation, we will use getLinearReadable on the whole frame 
+                            // (or just payload if we advance read pointer temporarily? No, that's messy).
+                            
+                            // Let's use a helper to get payload data.
+                            // Since we are in "High Performance", we should avoid the copy if possible.
+                            // But our CRC32 takes a pointer.
+                            // Let's just use getLinearReadable for the payload part.
+                            // We can't easily "peek" linear pointer at offset without exposing internal buffer.
+                            // RingBuffer::getLinearReadable works at readPos.
+                            
+                            // Hack: We know we are at the start of the frame.
+                            // We can get linear view of the WHOLE frame (Header+Payload+Footer).
+                            const uint8_t* framePtr = _buffer.getLinearReadable(HEADER_SIZE + _currentPayloadLen + FOOTER_SIZE);
+                            
+                            const uint8_t* payloadPtr = framePtr + HEADER_SIZE;
+                            
                             uint32_t calc_pcrc = CRC32::calculate(payloadPtr, _currentPayloadLen);
 
                             if (stored_pcrc == calc_pcrc) {
                                 // Valid Frame
-                                std::vector<uint8_t> msg(payloadPtr, payloadPtr + _currentPayloadLen);
-                                _callback(msg);
+                                _callback(payloadPtr, _currentPayloadLen);
 
                                 // Consume frame
-                                _buffer.erase(_buffer.begin(), _buffer.begin() + HEADER_SIZE + _currentPayloadLen + FOOTER_SIZE);
+                                _buffer.commitRead(HEADER_SIZE + _currentPayloadLen + FOOTER_SIZE);
                                 
-                                // Stay in Fast Path
                                 _state = State::FAST_PATH_SYNC;
                                 progress = true;
                             } else {
-                                // Payload CRC failed. Frame corrupted.
-                                // Switch to Resync.
+                                // CRC failed
                                 _state = State::RESYNC_SEARCH;
-                                // Consume 1 byte to start search from next position
-                                _buffer.erase(_buffer.begin());
+                                _buffer.commitRead(1);
                                 progress = true;
                             }
                         }
@@ -134,52 +170,34 @@ namespace FrameProto {
                     case State::RESYNC_SEARCH:
                         // Scan for SYNC
                         if (_buffer.size() >= 2) {
-                            size_t foundPos = 0;
+                            // We need to find SYNC.
+                            // Linear scanning in RingBuffer is tricky if we don't have direct access.
+                            // But we can peek.
+                            // Optimization: getLinearReadable for as much as possible and scan with memchr/loop.
+                            
+                            const uint8_t* ptr = _buffer.getLinearReadable(_buffer.size());
+                            // Note: this might copy if wrapped. But Resync is "slow path" so acceptable.
+                            
+                            size_t searchLimit = _buffer.size() - 1;
                             bool found = false;
-                            for (size_t i = 0; i < _buffer.size() - 1; ++i) {
-                                if (_buffer[i] == SYNC_BYTE_1 && _buffer[i+1] == SYNC_BYTE_2) {
-                                    // Potential sync found
-                                    // Try to verify header if we have enough bytes
-                                    if (_buffer.size() - i >= HEADER_SIZE) {
-                                        uint32_t lenBE;
-                                        std::memcpy(&lenBE, &_buffer[i+2], 4);
-                                        uint8_t stored_crc = _buffer[i+6];
-                                        uint8_t calc_crc = crc8(reinterpret_cast<uint8_t*>(&lenBE), 4);
-                                        
-                                        if (stored_crc == calc_crc) {
-                                            uint32_t len = ntohl(lenBE);
-                                            if (len <= MAX_PAYLOAD_SIZE) {
-                                                // Header looks valid.
-                                                found = true;
-                                                foundPos = i;
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        // Not enough bytes to verify header yet, but we found a sync candidate.
-                                        // We should probably wait for more data or assume this is it.
-                                        // To be safe, let's just consume up to i and switch to FAST_PATH_HEADER logic
-                                        // which will wait for more data.
-                                        found = true;
-                                        foundPos = i;
-                                        break;
-                                    }
+                            size_t foundOffset = 0;
+
+                            for (size_t i = 0; i < searchLimit; ++i) {
+                                if (ptr[i] == SYNC_BYTE_1 && ptr[i+1] == SYNC_BYTE_2) {
+                                    // Found candidate
+                                    found = true;
+                                    foundOffset = i;
+                                    break;
                                 }
                             }
 
                             if (found) {
-                                // Discard garbage before sync
-                                if (foundPos > 0) {
-                                    _buffer.erase(_buffer.begin(), _buffer.begin() + foundPos);
-                                }
+                                _buffer.commitRead(foundOffset);
                                 _state = State::FAST_PATH_HEADER;
                                 progress = true;
                             } else {
-                                // No sync found in current buffer.
-                                // Keep the last byte just in case it's the first byte of a sync
-                                if (_buffer.size() > 1) {
-                                    _buffer.erase(_buffer.begin(), _buffer.end() - 1);
-                                }
+                                // Consume all but last byte
+                                _buffer.commitRead(searchLimit);
                             }
                         }
                         break;

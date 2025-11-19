@@ -5,51 +5,66 @@
 #include <vector>
 #include <cstdint>
 #include <cstring>
-#include <arpa/inet.h> // For htonl. If windows, might need winsock2.h or custom endian swap.
 
-// Handling Endianness for cross-platform compatibility
+// Handling Endianness
 #ifdef _WIN32
 #include <winsock2.h>
-#pragma comment(lib, "ws2_32.lib")
 #else
 #include <arpa/inet.h>
 #endif
 
 namespace FrameProto {
 
+    // Structure to hold frame parts for scatter/gather I/O (writev)
+    struct FrameParts {
+        FrameHeader header;
+        const uint8_t* payloadPtr;
+        uint32_t payloadLen;
+        uint32_t footerCRC; // Stored in Big Endian
+    };
+
     class FrameSender {
     public:
+        // Legacy method (copies to single vector) - kept for compatibility/ease of use
         static std::vector<uint8_t> buildFrame(const std::vector<uint8_t>& payload) {
-            std::vector<uint8_t> frame;
-            uint32_t payloadLen = static_cast<uint32_t>(payload.size());
+            FrameParts parts = prepareFrame(payload.data(), payload.size());
             
-            // Total size = Header + Payload + Footer
-            frame.reserve(HEADER_SIZE + payloadLen + FOOTER_SIZE);
+            std::vector<uint8_t> frame;
+            frame.reserve(HEADER_SIZE + parts.payloadLen + FOOTER_SIZE);
 
-            // 1. Header
-            // Sync
-            frame.push_back(SYNC_BYTE_1);
-            frame.push_back(SYNC_BYTE_2);
+            // Header
+            const uint8_t* hPtr = reinterpret_cast<const uint8_t*>(&parts.header);
+            frame.insert(frame.end(), hPtr, hPtr + HEADER_SIZE);
 
-            // Length (Big Endian)
-            uint32_t lenBE = htonl(payloadLen);
-            const uint8_t* lenPtr = reinterpret_cast<const uint8_t*>(&lenBE);
-            frame.insert(frame.end(), lenPtr, lenPtr + 4);
+            // Payload
+            frame.insert(frame.end(), parts.payloadPtr, parts.payloadPtr + parts.payloadLen);
 
-            // H_CRC (CRC8 of the 4-byte Length field)
-            uint8_t h_crc = crc8(lenPtr, 4);
-            frame.push_back(h_crc);
-
-            // 2. Payload
-            frame.insert(frame.end(), payload.begin(), payload.end());
-
-            // 3. Footer (CRC32 of Payload)
-            uint32_t p_crc = CRC32::calculate(payload.data(), payloadLen);
-            uint32_t crcBE = htonl(p_crc);
-            const uint8_t* crcPtr = reinterpret_cast<const uint8_t*>(&crcBE);
-            frame.insert(frame.end(), crcPtr, crcPtr + 4);
+            // Footer
+            const uint8_t* fPtr = reinterpret_cast<const uint8_t*>(&parts.footerCRC);
+            frame.insert(frame.end(), fPtr, fPtr + FOOTER_SIZE);
 
             return frame;
+        }
+
+        // Zero-Copy preparation. Returns parts that can be sent via writev.
+        // Note: The payload pointer must remain valid until sent.
+        static FrameParts prepareFrame(const uint8_t* payload, size_t len) {
+            FrameParts parts;
+            
+            // 1. Header
+            parts.header.sync = htons(SYNC_WORD); // 0xFA 0xF3
+            parts.header.length = htonl(static_cast<uint32_t>(len));
+            parts.header.h_crc = crc8(reinterpret_cast<uint8_t*>(&parts.header.length), 4);
+
+            // 2. Payload
+            parts.payloadPtr = payload;
+            parts.payloadLen = static_cast<uint32_t>(len);
+
+            // 3. Footer
+            uint32_t p_crc = CRC32::calculate(payload, len);
+            parts.footerCRC = htonl(p_crc);
+
+            return parts;
         }
     };
 

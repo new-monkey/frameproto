@@ -77,10 +77,10 @@ int main() {
     int receivedCount = 0;
     std::vector<std::string> receivedSeqs;
 
-    FrameReceiver receiver([&](const std::vector<uint8_t>& msg) {
+    FrameReceiver receiver([&](const uint8_t* data, size_t len) {
         receivedCount++;
         // Extract sequence string
-        std::string s(msg.begin(), msg.end());
+        std::string s(data, data + len);
         size_t found = s.find("MSG_");
         if (found != std::string::npos) {
             size_t end = s.find("_", found + 4);
